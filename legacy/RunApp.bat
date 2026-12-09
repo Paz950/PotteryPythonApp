@@ -2,5 +2,5 @@
 echo Starting PotteryApp...
 set "PYTHONPATH=%~dp0..\core;%PYTHONPATH%"
 cd /d "%~dp0"
-py "%~dp0main.py"
+py -3.11 "%~dp0main.py"
 pause

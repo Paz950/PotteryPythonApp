@@ -11,6 +11,9 @@
 | 4 | Symmetry-axis modes & left side | **Done** (2026-09-29) – axis selector added in stage 3; left side done, waiting for user test, see §13 |
 | 5 | Handles: lasso, outline, mirror to left, handle section | **Done** (2026-09-29) – waiting for user test, see §14 |
 | 6 | Scale bar, rim diameter, texture lines, save image | **Done** (2026-09-30) – waiting for user test, see §18 |
+| 7 | Rim/base circle fitted to 3 or more points, Finish/Undo/Cancel, fit warnings | **Done** (2026-12-09) – waiting for user test, see §22 |
+| 8a | Texture & Raster group + Section Material (raster) | **Done** (2026-12-09) – waiting for user test, see §23 |
+| 8b | Surface treatments (slip, burnish, burnish over slip, white slip) by lasso | **Done** (2026-12-09) – waiting for user test, see §23 |
 
 After each stage: stop and let the user test before continuing.
 
@@ -30,8 +33,8 @@ After each stage: stop and let the user test before continuing.
 2. **Vessel type** – radio buttons (only one selectable): `Sherd` / `Whole Vessel`.
    - Checkbox **Symmetrical** (default: checked).
    - Checkbox **Inner Wall Fully Scanned** (default: checked for Sherd, unchecked for Whole Vessel; reset when the type changes; user may override). Checked → scanned walls are used as they are; unchecked → the inner wall is completed (6-step pipeline).
-3. **Set Rim Plane** / **Set Base Plane** – each picks 3 points in the 3D view.
-   - The user must pick the 3 points **on the tip (edge) of the rim / base**, so that the circle through them gives a real center and diameter (`circle_from_3_points_3d`).
+3. **Set Rim Plane** / **Set Base Plane** – each picks **3 or more** points in the 3D view, then **Finish** (since 2026-12-09, see §22).
+   - The user must pick the points **on the tip (edge) of the rim / base**, so that the circle fitted to them gives a real center and diameter (`fit_circle_3d`).
    - A ✓ indicator shows which planes are set.
 4. **Alignment Plane** – radio buttons: `Rim` / `Base`.
    - Default: Sherd → Rim, Whole Vessel → Base (changing the vessel type resets the default; user may override).
@@ -79,7 +82,7 @@ Implementation outline:
 Implemented in `pottery_processor.py` (stage 1, section "Pottery Studio geometry"):
 - Coordinates: **uv** = inside the slicing plane, u = distance from the axis (right side u ≥ 0), v = along the axis. The axis is always u = 0, so the 6-step pipeline and mirroring (u → −u) work unchanged for a tilted axis. uv → **drawing** is a pure rotation (true shape kept; aligned +Z is up).
 - `rotation_between`, `alignment_transform(p1,p2,p3, points, plane)`, `apply_alignment` – alignment with automatic up/down.
-- `circle_through_3_points` – rim/base circle (center, radius, normal). **Use this, not `circle_from_3_points_3d`** (see §9).
+- `circle_through_3_points` – rim/base circle (center, radius, normal). **Use this, not `circle_from_3_points_3d`** (see §9). Since 2026-12-09 the Studio uses `fit_circle_3d` (3 or more points, §22), which calls it for exactly 3 points.
 - `build_symmetry_axis(mode, rim_circle, base_circle)` – modes `'rim'`, `'base'`, `'centers'`.
 - `slice_frame(axis_point, axis_dir, angle_deg)` – for a vertical axis identical to `extract_profile`.
 - `points_to_uv`, `uv_to_3d`, `uv_to_drawing`, `drawing_to_uv`, `geometry_uv_to_drawing`, `mirror_uv`, `reflect_across_line_2d`.
@@ -144,6 +147,16 @@ Folder: `C:\Users\lenovo\Desktop\AmitDagan\models\` – the user approved loadin
 | 18 | Saved file name | STL file name + `_scheme` (e.g. `bilbil23_scheme.png`), default folder = the STL's folder |
 | 19 | Startup check | Pottery Studio (like the beta) starts only if `C:\p` exists, else "ERROR - call Paz Burstein 0523423548 for technical support" (2026-10-20) |
 | 20 | `.exe` | `MainPottery\PotteryStudio\PotteryStudio.exe`; GitHub gets the code only (2026-10-20) |
+| 21 | More than 3 rim/base points | Fit the circle to 3 or more points; a **Finish** button ends picking (2026-12-09) |
+| 22 | Setting a plane again | **Starts over** – the new points replace the old ones on Finish; Cancel keeps the old plane |
+| 23 | Picking controls | Buttons only (no keyboard shortcuts); one set (Finish / Undo Last Point / Cancel) shared by rim and base |
+| 24 | Poor fit | **Warn only** – show the fit error, ⚠ warnings and mark the worst point; the plane is set anyway |
+| 25 | Textures & rasters | From the archaeologist's guide (`texture/M1.jpeg`, `M2.jpeg`); everything is drawn on the **Scheme** tab only; all their buttons in one group **Texture & Raster** under Clean Noise (2026-12-09) |
+| 26 | Ceramic raster | Stays **solid black** |
+| 27 | Pattern controls | The user controls density (spacing), line width and direction – for rasters and surface treatments |
+| 28 | Surface treatment area | User lassos it on the Scheme; drawn only where the lasso overlaps the vessel (the handle counts); overlapping areas – both drawn |
+| 29 | Burnish over slip | Dense thin diagonal lines (looks grey) + burnish lines on top; slip direction follows the side (`\` outside, `/` inside) |
+| 30 | Locus / basket numbers | Not needed |
 | 11 | Button labels & controls | Exactly as specified in §2 (e.g. "Load STL", "Set Rim Plane", "Set Base Plane", radio buttons, "Add Texture Lines", "Save Scheme Image") – **not** the numbered labels of the old GUIs ("1. Load STL", "2. Align (Pick 3 Points on Base/Rim)", ...) |
 
 ## 9. Findings from stage 1 (2026-09-28)
@@ -275,4 +288,52 @@ Folder: `C:\Users\lenovo\Desktop\AmitDagan\models\` – the user approved loadin
 - Files moved with `git mv` (history kept); nothing deleted.
 - `studio/pottery_studio.py` adds `../core` to `sys.path`; the beta adds its own folder (frozen copy); the legacy launchers set `PYTHONPATH=..\core` and `cd` to their folder – the legacy `.py` files were not changed.
 - Each launcher starts its script by full path (`%~dp0`) → works from any working directory (drag-and-drop of an STL). All 5 launchers tested: each program window opens.
-- `.gitignore`: `__pycache__/`, `*.pyc`, `media/`. (The one cache file already tracked in git, `__pycache__/pottery_processor.cpython-311.pyc`, was left as is – nothing removed.)
+- `.gitignore`: `__pycache__/`, `*.pyc`, `media/`.
+- Launchers (2026-12-09): `py` → `py -3.11` in all 5 `.bat` files – Python 3.12 became the default `py` and has none of the libraries; 3.11 has them all.
+
+## 22. Rim / base circle from 3 or more points (2026-12-09)
+- Why: 3 clicks on a short rim arc gave an unstable plane and diameter (§11: 55 cm and a 35° tilt on the sherd).
+- **Picking:** Set Rim/Base Plane starts picking (earlier points of that plane are replaced on Finish). While picking, the same button reads **Finish Rim Plane (n points)** – enabled from 3 points – and two buttons appear: **Undo Last Point** and **Cancel** (Cancel keeps the previous plane). The other plane's button is disabled. The 3D message shows how many points were picked. Points on one line → message, picking continues.
+- Hint: "Click at least 3 points (5–8 recommended) spread along the tip of the rim / base, then click Finish."
+- **Math (`core/pottery_processor.py`, new functions; existing ones unchanged):**
+  - `fit_plane(points)` – least-squares plane (SVD), normal up.
+  - `fit_circle_3d(points)` – 3 points: exactly `circle_through_3_points`; more: plane fit, project, algebraic (Kasa) circle, geometric refinement (`least_squares`). Returns (center, radius, normal, info) with each point's distance from the circle, RMS / max error, worst point, and the arc the points span (360° − largest angular gap).
+  - `alignment_from_points(plane_points, points, plane)` – `alignment_transform` for N points (fitted plane, centroid as center). With 3 points the result is identical to before.
+- **Fit info (warn only, decision 24):** the plane label shows "Ø · n points", then "Fit error X mm · arc Y°" (with 3 points: "add more points to check the fit" – the error is always 0). Warnings (⚠, also in the Log): poor fit when RMS > 1 mm or the worst point > 2 mm (only with > 3 points) – the worst point gets an orange halo in the 3D view; short arc when < 90°. Thresholds: `FIT_RMS_WARN`, `FIT_MAX_WARN`, `ARC_WARN` at the top of `pottery_studio.py`.
+- **Log:** all clicked points (STL coordinates), the diameter, fit error, arc and each point's distance from the circle.
+- Not changed: `beta_amit/` (frozen) and `legacy/`.
+- `log()` no longer crashes when the console's code page (Hebrew cp1255) cannot print a symbol such as Ø or ⚠.
+- Tested (synthetic): 3 points give exactly the old circle and alignment; 8 noisy points (0.3 mm) on 180° → centre within 0.24 mm, R 120.1/120; a 4 mm wrong click among 6 points → "point 3 is 2.0 mm off", halo shown; collinear points rejected; GUI driven by script (Finish disabled below 3 points, Undo, Cancel keeps the old rim, short-arc warning). Real mouse clicks still need the user's test.
+- Known limit (§22): more points help less than hoped on a **short** arc (40° arc, 0.3 mm noise: radius spread 112–129 mm with 3 points, 113–128 mm with 8) – the short-arc warning tells the user the diameter is an estimate. (The one cache file already tracked in git, `__pycache__/pottery_processor.cpython-311.pyc`, was left as is – nothing removed.)
+
+## 23. Textures & rasters (from the archaeologist's guide, 2026-12-09)
+Source: `texture/M1.jpeg`, `texture/M2.jpeg` ("מדריך לציור ממצאים"). M2's unlabelled first row is the sample of **ראסטר לאבן** (stone), the last row of M1.
+- **Raster = the fill of the section, by material:** ceramic (solid black), stone (fine dense diagonal lines – looks grey), faience (vertical lines), metal (diagonal cross-hatching), bone (short staggered `/` dashes).
+- **Surface treatment = slip / burnish, on the surface:** external slip (`\` lines going down from left to right), internal slip (`/` lines going down from right to left), dense burnish without slip (broken uneven horizontal lines), dense burnish over slip (the same on very dense thin diagonal lines that look grey), white slip (scattered dots). Outside surface = left half (external view); inside surface = right half between the axis and the section's inner wall.
+
+### Stage 8a – Texture & Raster group, Section Material (done 2026-12-09)
+- Panel: new group **Texture & Raster** under Clean Noise: **Add Texture Lines**, **Undo Last Line** (moved here from "Finish Scheme"), **Section Material** (Ceramic / Stone / Faience / Metal / Bone), **Spacing** (mm), **Line Width** (pt), **Direction** (0–179°, counter-clockwise from horizontal) with quick buttons `\` 135°, `/` 45°, `—` 0°, `|` 90°. The group "Finish Scheme" is now **Save** (Save Scheme Image only).
+- Ceramic: solid black, no settings (controls disabled). Other materials: white fill + line pattern + black outline. The raster fills the wall section and the handle section.
+- Each material keeps its own settings while the program runs (switching materials and back keeps them). The material is not reset by plane/axis changes.
+- Defaults (`MATERIALS` at the top of `pottery_studio.py`): stone 0.5 mm / 0.25 pt / 135°; faience 0.8 mm / 0.4 pt / 90°; metal 1.0 mm / 0.4 pt / 45° + 135°; bone 1.6 mm / 0.7 pt / 60°, dash 0.9 × spacing, gap 1.1 × spacing (so Spacing changes the whole bone pattern).
+- Spacing is in vessel mm (the scale bar's scale), so the pattern keeps its size relative to the vessel; very dense thin lines look grey on screen, as in the guide. Patterns are vector lines (sharp in PDF).
+- Math: `hatch_segments(region, spacing, angle, dash, gap)` in `core/pottery_processor.py` – parallel lines on a fixed grid clipped to the region (holes respected), optional staggered dashes.
+- Tested on a synthetic bowl: all 5 materials drawn and clipped correctly (images checked), settings kept per material, direction buttons. Real STL test by the user still needed.
+
+### Stage 8b – Surface treatments (done 2026-12-09)
+- Scheme tab only. Group **Texture & Raster**, part **Surface Treatment**: Type (Slip / Dense Burnish / Burnish over Slip / White Slip), **Lasso Treatment Area** (toggle; stays on for more areas until clicked again), Spacing, Line Width (Dot Size for white slip), Direction (angle + `\ / — |`), Irregularity, **New Pattern** (new random version of the selected area), list of areas (e.g. "Slip · outside · 1.2 mm"), **Delete Area**, status line.
+- **Controls:** with an area selected they show its settings and changes apply to it at once (its lasso is shown dashed orange – never saved); with none selected they are the settings for the next lasso of the chosen type (kept per type). A new area is selected right after its lasso. Choosing a type clears the selection (prepares the next area). Direction is disabled for white slip; Irregularity for plain slip; New Pattern only for the random patterns (burnish, burnish over slip, white slip).
+- **Where it is drawn** (`_surface_regions`): only where the lasso overlaps the vessel surface – a lasso that covers no surface is refused ("does not cover the vessel"):
+  - outside: left of the axis – symmetrical: the mirrored outer wall closed at the axis; not symmetrical: the real left half's external view (`half_view()` region); both below the rim line. Also the handle's outside view (right side) and its left copy – handles are not clipped at the rim line;
+  - inside: the right half's silhouette (axis → outer wall → rim line) minus the section and the handle, below the rim line – never over the section.
+- **Direction:** an area's kind is the side of the axis where most of its lasso lies (outside / inside). Its Direction applies to surfaces of that kind; surfaces of the other kind in the same lasso (e.g. the handle in an inside lasso, or across the axis) get the mirrored direction (180° − angle). Default slip: `\` (135°) for an outside lasso, `/` (45°) for an inside lasso. Burnish default horizontal.
+- **Patterns** (drawing coordinates, vessel mm, vector lines):
+  - Slip: parallel lines (`hatch_segments`), default 1.2 mm / 0.4 pt.
+  - Dense Burnish: rows of broken uneven strokes (`burnish_segments`): stroke length ≈ 4 × spacing, gaps, small row/angle wobble and width variation, all scaled by Irregularity (0 = regular dashed rows); default 1.0 mm / 0.5 pt / 0.5.
+  - Burnish over Slip: the slip layer (very dense thin diagonals: 0.4 × spacing, 0.15 pt – looks grey; `\` outside, `/` inside) + the burnish on top.
+  - White Slip: dots on a staggered grid moved randomly (`surface_dots`), default 3 mm / 2 pt dot / 0.8.
+  - Random patterns are seeded per area and anchored to a fixed grid, so they do not jump when the area or the angle changes; New Pattern picks a new seed.
+- Drawn before the section (the section covers the handle roots), so overlapping areas are both drawn.
+- Areas are stored in uv, kept on angle changes, cleared (logged) when the planes/alignment/type/axis change and on Load STL.
+- **Speed:** the surface regions and each area's clipped shape are cached while the geometry is the same (the cache keeps references to the objects it was built from); pattern lines are added without recomputing the axis limits; the section is filled with a `PolyCollection` instead of `ax.fill` (which measured each of the scan outline's thousands of points – this also speeds up the scheme without textures); pattern control changes redraw after 150 ms (one redraw for fast clicking). 5 areas at default spacing: ~0.4 s per redraw.
+- Tested on a synthetic bowl with a torus handle: all 4 types outside / inside / across the axis / over the handle and its left copy, refused lasso outside the vessel, editing, New Pattern, Delete, clearing on axis change, non-symmetrical left region, handle section filled with the material, PNG and PDF export (images checked). Real STL test by the user still needed.

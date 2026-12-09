@@ -10,7 +10,7 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QHBoxLayout, QPushButton, QLabel, QFileDialog,
                              QTabWidget, QMessageBox, QRadioButton, QButtonGroup,
                              QCheckBox, QGroupBox, QTextEdit, QScrollArea,
-                             QSpinBox, QDoubleSpinBox, QComboBox, QGridLayout)
+                             QSpinBox, QDoubleSpinBox, QComboBox, QGridLayout, QListWidget)
 from PyQt5.QtCore import Qt, QTimer
 import pyvista as pv
 from pyvistaqt import QtInteractor
@@ -18,7 +18,8 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from matplotlib.widgets import LassoSelector
 import matplotlib.patches as patches
-from shapely.geometry import Point, LineString
+from shapely.geometry import Point, LineString, Polygon
+from matplotlib.collections import LineCollection, PolyCollection
 
 # The shared calculations live in ../core (project layout: studio/, core/, legacy/, beta_amit/, docs/)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core"))
@@ -29,6 +30,37 @@ BASE_COLOR = '#2e6fd8'
 PICK_COLOR = '#f0ad4e'
 CLAY_COLOR = '#d8c3a5'
 SLICE_COLOR = '#4caf50'
+
+# Rim / base circle fit: when to warn (warning only, the plane is still set)
+FIT_RMS_WARN = 1.0     # mm – typical distance of the clicked points from the fitted circle
+FIT_MAX_WARN = 2.0     # mm – the worst point's distance from the circle
+ARC_WARN = 90.0        # degrees – points spanning a shorter arc give only an estimated diameter
+
+# Section material (raster) – from the archaeologist's drawing guide (texture/M1, M2).
+# Ceramic is solid black; the others are line patterns, drawn in vessel mm (same scale as the scale bar).
+# angle: direction of the lines, counter-clockwise from horizontal (45 = '/', 135 = '\').
+MATERIALS = {
+    'ceramic': {'label': "Ceramic"},
+    'stone':   {'label': "Stone",   'spacing': 0.5, 'width': 0.25, 'angle': 135},
+    'faience': {'label': "Faience", 'spacing': 0.8, 'width': 0.4,  'angle': 90},
+    'metal':   {'label': "Metal",   'spacing': 1.0, 'width': 0.4,  'angle': 45,  'cross': True},
+    # dash / gap: dash length and the gap between dashes, as multiples of the spacing
+    'bone':    {'label': "Bone",    'spacing': 1.6, 'width': 0.7,  'angle': 60,  'dash': 0.9, 'gap': 1.1},
+}
+
+# Surface treatments (slip / burnish) – drawn where the user's lasso overlaps the vessel surface.
+# angle: direction on the surface where the lasso was drawn; surfaces of the other kind
+# (outside <-> inside) get the mirrored direction. Slip: '\' outside, '/' inside (the guide).
+# width: line width or dot size (pt). irregularity: 0 = regular, 1 = very uneven.
+TREATMENTS = {
+    'slip':          {'label': "Slip",              'spacing': 1.2, 'width': 0.4, 'angle': 135, 'irregularity': None},
+    'burnish':       {'label': "Dense Burnish",     'spacing': 1.0, 'width': 0.5, 'angle': 0,   'irregularity': 0.5},
+    'burnish_slip':  {'label': "Burnish over Slip", 'spacing': 1.0, 'width': 0.5, 'angle': 0,   'irregularity': 0.5},
+    'white_slip':    {'label': "White Slip",        'spacing': 3.0, 'width': 2.0, 'angle': None, 'irregularity': 0.8},
+}
+# The slip layer under "Burnish over Slip": very dense thin diagonal lines (looks grey)
+BOS_SLIP_SPACING = 0.4   # × the burnish spacing
+BOS_SLIP_WIDTH = 0.15    # pt
 
 STEP_NAMES = [
     "Step 1: Raw Points & Handle Selection",
@@ -62,8 +94,10 @@ class PotteryStudio(QMainWindow):
         self.mesh_faces = None        # Mx3 triangle indices (for cutting the mesh itself)
         self._section_mesh = None     # (key, trimesh) cache of the aligned mesh used for cutting
         self.points_raw = None        # Nx3
-        self.rim_points_raw = None    # 3x3, picked on the tip of the rim
-        self.base_points_raw = None   # 3x3, picked on the tip of the base
+        self.rim_points_raw = None    # Nx3 (N >= 3), picked on the tip of the rim
+        self.base_points_raw = None   # Nx3 (N >= 3), picked on the tip of the base
+        self.rim_fit_info = None      # fit quality of the rim circle (pottery_processor.fit_circle_3d)
+        self.base_fit_info = None
 
         # Alignment (derived from the chosen plane)
         self.align_R = None
@@ -104,12 +138,25 @@ class PotteryStudio(QMainWindow):
         self._temp_line = None
         self.texture_lines_uv = []    # straight texture/decoration lines (uv, 2 points each)
         self._exporting = False       # True while saving: helper markings are not drawn
+        # Section material (raster); each material keeps its own pattern settings
+        self.material = 'ceramic'
+        self.material_params = {k: {p: v for p, v in m.items() if p != 'label'} for k, m in MATERIALS.items()}
+        # Surface treatment areas: dicts with type, lasso_uv, kind ('outside'/'inside'), spacing,
+        # width, angle, irregularity, seed. Settings for the next lasso are kept per type.
+        self.treatments = []
+        self.treat_defaults = {k: {p: v for p, v in t.items() if p != 'label'} for k, t in TREATMENTS.items()}
+        self.left_region_uv = None    # outside surface of the left half (non-symmetrical vessels)
 
         # Recompute the profile shortly after the last angle/ratio change (keeps the spinbox responsive)
         self.profile_timer = QTimer(self)
         self.profile_timer.setSingleShot(True)
         self.profile_timer.setInterval(120)
         self.profile_timer.timeout.connect(self.update_profile)
+        # Same for the pattern settings (material and surface treatments): redraw the Scheme once
+        self.scheme_timer = QTimer(self)
+        self.scheme_timer.setSingleShot(True)
+        self.scheme_timer.setInterval(150)
+        self.scheme_timer.timeout.connect(self._redraw_scheme_now)
 
         self._apply_stylesheet()
         self._init_ui()
@@ -298,6 +345,7 @@ class PotteryStudio(QMainWindow):
         planes_layout.addWidget(self.btn_rim_plane)
         self.lbl_rim = QLabel("Rim: not set")
         self.lbl_rim.setObjectName("status")
+        self.lbl_rim.setWordWrap(True)
         planes_layout.addWidget(self.lbl_rim)
         self.btn_base_plane = QPushButton("Set Base Plane")
         self.btn_base_plane.setCheckable(True)
@@ -305,8 +353,21 @@ class PotteryStudio(QMainWindow):
         planes_layout.addWidget(self.btn_base_plane)
         self.lbl_base = QLabel("Base: not set")
         self.lbl_base.setObjectName("status")
+        self.lbl_base.setWordWrap(True)
         planes_layout.addWidget(self.lbl_base)
-        hint = QLabel("Click 3 points on the tip of the rim / base.")
+        # Shown only while picking (shared by the rim and the base)
+        pick_row = QHBoxLayout()
+        self.btn_undo_point = QPushButton("Undo Last Point")
+        self.btn_undo_point.setObjectName("small")
+        self.btn_undo_point.clicked.connect(self.undo_last_point)
+        pick_row.addWidget(self.btn_undo_point)
+        self.btn_cancel_pick = QPushButton("Cancel")
+        self.btn_cancel_pick.setObjectName("small")
+        self.btn_cancel_pick.clicked.connect(self.cancel_picking)
+        pick_row.addWidget(self.btn_cancel_pick)
+        planes_layout.addLayout(pick_row)
+        hint = QLabel("Click at least 3 points (5–8 recommended) spread along the tip of the rim / base, "
+                      "then click Finish.")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         planes_layout.addWidget(hint)
@@ -426,16 +487,129 @@ class PotteryStudio(QMainWindow):
         noise_layout.addWidget(self.btn_restore)
         panel.addWidget(self.grp_noise)
 
-        # Finish: texture lines and saving the scheme
-        self.grp_finish = QGroupBox("Finish Scheme")
-        finish_layout = QVBoxLayout(self.grp_finish)
+        # Texture & raster: texture lines, section material (and, in stage 2, surface treatments).
+        # Everything here is drawn on the Scheme tab only.
+        self.grp_texture = QGroupBox("Texture && Raster")
+        texture_layout = QVBoxLayout(self.grp_texture)
         self.btn_texture = QPushButton("Add Texture Lines")
         self.btn_texture.setCheckable(True)
         self.btn_texture.clicked.connect(lambda: self.set_interaction('texture'))
-        finish_layout.addWidget(self.btn_texture)
+        texture_layout.addWidget(self.btn_texture)
         self.btn_undo_texture = QPushButton("Undo Last Line")
         self.btn_undo_texture.clicked.connect(self.undo_texture_line)
-        finish_layout.addWidget(self.btn_undo_texture)
+        texture_layout.addWidget(self.btn_undo_texture)
+
+        mat_grid = QGridLayout()
+        mat_grid.addWidget(QLabel("Section Material:"), 0, 0)
+        self.combo_material = QComboBox()
+        for key, m in MATERIALS.items():
+            self.combo_material.addItem(m['label'], key)
+        self.combo_material.currentIndexChanged.connect(self.on_material_changed)
+        mat_grid.addWidget(self.combo_material, 0, 1)
+        mat_grid.addWidget(QLabel("Spacing:"), 1, 0)
+        self.spin_mat_spacing = QDoubleSpinBox()
+        self.spin_mat_spacing.setRange(0.2, 20.0)
+        self.spin_mat_spacing.setSingleStep(0.1)
+        self.spin_mat_spacing.setSuffix(" mm")
+        mat_grid.addWidget(self.spin_mat_spacing, 1, 1)
+        mat_grid.addWidget(QLabel("Line Width:"), 2, 0)
+        self.spin_mat_width = QDoubleSpinBox()
+        self.spin_mat_width.setRange(0.05, 3.0)
+        self.spin_mat_width.setSingleStep(0.05)
+        self.spin_mat_width.setSuffix(" pt")
+        mat_grid.addWidget(self.spin_mat_width, 2, 1)
+        mat_grid.addWidget(QLabel("Direction:"), 3, 0)
+        self.spin_mat_angle = QSpinBox()
+        self.spin_mat_angle.setRange(0, 179)
+        self.spin_mat_angle.setWrapping(True)
+        self.spin_mat_angle.setSuffix("°")
+        mat_grid.addWidget(self.spin_mat_angle, 3, 1)
+        texture_layout.addLayout(mat_grid)
+        dir_row = QHBoxLayout()
+        self.mat_dir_buttons = []
+        # '\' = going down from left to right, '/' = going down from right to left
+        for text, angle in (("\\", 135), ("/", 45), ("—", 0), ("|", 90)):
+            btn = QPushButton(text)
+            btn.setObjectName("small")
+            btn.setToolTip(f"{angle}°")
+            btn.clicked.connect(lambda _=False, a=angle: self.spin_mat_angle.setValue(a))
+            dir_row.addWidget(btn)
+            self.mat_dir_buttons.append(btn)
+        texture_layout.addLayout(dir_row)
+        for spin in (self.spin_mat_spacing, self.spin_mat_width, self.spin_mat_angle):
+            spin.valueChanged.connect(self.on_material_param_changed)
+
+        # Surface treatment (slip / burnish) areas, lassoed on the Scheme
+        tr_grid = QGridLayout()
+        tr_grid.addWidget(QLabel("Surface Treatment:"), 0, 0)
+        self.combo_treat = QComboBox()
+        for key, t in TREATMENTS.items():
+            self.combo_treat.addItem(t['label'], key)
+        self.combo_treat.currentIndexChanged.connect(self.on_treat_type_changed)
+        tr_grid.addWidget(self.combo_treat, 0, 1)
+        texture_layout.addLayout(tr_grid)
+        self.btn_lasso_treat = QPushButton("Lasso Treatment Area")
+        self.btn_lasso_treat.setCheckable(True)
+        self.btn_lasso_treat.clicked.connect(lambda: self.set_interaction('treatment'))
+        texture_layout.addWidget(self.btn_lasso_treat)
+        tr_params = QGridLayout()
+        tr_params.addWidget(QLabel("Spacing:"), 0, 0)
+        self.spin_tr_spacing = QDoubleSpinBox()
+        self.spin_tr_spacing.setRange(0.3, 20.0)
+        self.spin_tr_spacing.setSingleStep(0.1)
+        self.spin_tr_spacing.setSuffix(" mm")
+        tr_params.addWidget(self.spin_tr_spacing, 0, 1)
+        self.lbl_tr_width = QLabel("Line Width:")
+        tr_params.addWidget(self.lbl_tr_width, 1, 0)
+        self.spin_tr_width = QDoubleSpinBox()
+        self.spin_tr_width.setRange(0.05, 6.0)
+        self.spin_tr_width.setSingleStep(0.05)
+        self.spin_tr_width.setSuffix(" pt")
+        tr_params.addWidget(self.spin_tr_width, 1, 1)
+        tr_params.addWidget(QLabel("Direction:"), 2, 0)
+        self.spin_tr_angle = QSpinBox()
+        self.spin_tr_angle.setRange(0, 179)
+        self.spin_tr_angle.setWrapping(True)
+        self.spin_tr_angle.setSuffix("°")
+        tr_params.addWidget(self.spin_tr_angle, 2, 1)
+        tr_params.addWidget(QLabel("Irregularity:"), 3, 0)
+        self.spin_tr_irr = QDoubleSpinBox()
+        self.spin_tr_irr.setRange(0.0, 1.0)
+        self.spin_tr_irr.setSingleStep(0.1)
+        tr_params.addWidget(self.spin_tr_irr, 3, 1)
+        texture_layout.addLayout(tr_params)
+        tr_dir_row = QHBoxLayout()
+        self.tr_dir_buttons = []
+        for text, angle in (("\\", 135), ("/", 45), ("—", 0), ("|", 90)):
+            btn = QPushButton(text)
+            btn.setObjectName("small")
+            btn.setToolTip(f"{angle}°")
+            btn.clicked.connect(lambda _=False, a=angle: self.spin_tr_angle.setValue(a))
+            tr_dir_row.addWidget(btn)
+            self.tr_dir_buttons.append(btn)
+        texture_layout.addLayout(tr_dir_row)
+        for spin in (self.spin_tr_spacing, self.spin_tr_width, self.spin_tr_angle, self.spin_tr_irr):
+            spin.valueChanged.connect(self.on_treat_param_changed)
+        self.btn_new_pattern = QPushButton("New Pattern")
+        self.btn_new_pattern.setToolTip("A new random version of the selected area's pattern")
+        self.btn_new_pattern.clicked.connect(self.new_treat_pattern)
+        texture_layout.addWidget(self.btn_new_pattern)
+        self.list_treat = QListWidget()
+        self.list_treat.setMaximumHeight(self.fontMetrics().height() * 6)
+        self.list_treat.currentRowChanged.connect(self.on_treat_selected)
+        texture_layout.addWidget(self.list_treat)
+        self.btn_delete_treat = QPushButton("Delete Area")
+        self.btn_delete_treat.clicked.connect(self.delete_treatment)
+        texture_layout.addWidget(self.btn_delete_treat)
+        self.lbl_treat = QLabel("")
+        self.lbl_treat.setObjectName("status")
+        self.lbl_treat.setWordWrap(True)
+        texture_layout.addWidget(self.lbl_treat)
+        panel.addWidget(self.grp_texture)
+
+        # Saving the scheme
+        self.grp_finish = QGroupBox("Save")
+        finish_layout = QVBoxLayout(self.grp_finish)
         self.btn_save = QPushButton("Save Scheme Image")
         self.btn_save.clicked.connect(self.save_scheme_image)
         finish_layout.addWidget(self.btn_save)
@@ -529,7 +703,12 @@ class PotteryStudio(QMainWindow):
 
     def log(self, msg):
         self.txt_log.append(msg)
-        print(msg)
+        try:
+            print(msg)
+        except UnicodeEncodeError:
+            # The console's code page (e.g. Hebrew cp1255) lacks symbols such as Ø or ⚠
+            enc = getattr(sys.stdout, 'encoding', None) or 'ascii'
+            print(msg.encode(enc, errors='replace').decode(enc, errors='replace'))
 
     # ------------------------------------------------------------------ State helpers
     def vessel_type(self):
@@ -641,10 +820,10 @@ class PotteryStudio(QMainWindow):
 
     # ------------------------------------------------------------------ Picking
     def toggle_picking(self, target):
+        """Set Rim/Base Plane starts picking (any earlier points of that plane are replaced);
+        while picking, the same button reads "Finish … Plane" and sets the plane."""
         if self.picking_target == target:
-            self._stop_picking()
-            self.log(f"{target.capitalize()} picking cancelled.")
-            self.redraw_3d()
+            self.finish_picking()
             return
         self._stop_picking()
         self.picking_target = target
@@ -679,36 +858,88 @@ class PotteryStudio(QMainWindow):
             self.plotter.add_mesh(pv.Sphere(radius=self._marker_size(), center=point),
                                   color=color, name=f'pick_{n}', pickable=False)
             self._show_pick_message()
-            if n == 3:
-                target = self.picking_target
-                pts_raw = self.to_raw(np.array(self.pick_buffer))
-                self._stop_picking()
-                self.set_plane(target, pts_raw)
+            self._update_controls()
         except Exception as e:
             self._stop_picking()
             QMessageBox.critical(self, "Picking", f"Picking error:\n{e}")
 
-    def set_plane(self, target, pts_raw):
-        """Stores 3 picked points (raw coordinates) for the rim or base plane."""
+    def undo_last_point(self):
+        if self.picking_target is None or not self.pick_buffer:
+            return
+        self.plotter.remove_actor(f'pick_{len(self.pick_buffer)}')
+        self.pick_buffer.pop()
+        self._show_pick_message()
+        self._update_controls()
+        self.plotter.render()
+
+    def cancel_picking(self):
+        if self.picking_target is None:
+            return
+        target = self.picking_target
+        self._stop_picking()
+        self.log(f"{target.capitalize()} picking cancelled.")
+        self.redraw_3d()
+
+    def finish_picking(self):
+        """Fits the circle to the picked points and sets the plane. If the points cannot
+        define a circle (fewer than 3, or all on one line), picking continues."""
+        target = self.picking_target
+        if target is None or len(self.pick_buffer) < 3:
+            return
+        pts_raw = self.to_raw(np.array(self.pick_buffer))
         try:
-            pottery_processor.circle_through_3_points(*pts_raw)
+            pottery_processor.fit_circle_3d(pts_raw)
         except ValueError:
             QMessageBox.warning(self, "Set Plane",
-                                "The 3 points are on one line. Please pick 3 points spread around the tip.")
-            self.redraw_3d()
+                                "The points are on one line. Please add points spread along the tip, "
+                                "or undo the last points.")
             return
+        self._stop_picking()
+        self.set_plane(target, pts_raw)
+
+    def set_plane(self, target, pts_raw):
+        """Stores the picked points (raw coordinates, 3 or more) for the rim or base plane."""
+        pts_raw = np.array(pts_raw, dtype=float)
         if target == 'rim':
-            self.rim_points_raw = np.array(pts_raw)
+            self.rim_points_raw = pts_raw
         else:
-            self.base_points_raw = np.array(pts_raw)
+            self.base_points_raw = pts_raw
         coords = "; ".join(f"({p[0]:.3f}, {p[1]:.3f}, {p[2]:.3f})" for p in pts_raw)
-        self.log(f"{target.capitalize()} plane set from 3 points (STL coordinates): {coords}")
+        self.log(f"{target.capitalize()} plane set from {len(pts_raw)} points (STL coordinates): {coords}")
         self.update_alignment(reset_camera=True)
+        info = self.plane_fit_info(target)
+        if info is not None:
+            circle = self.rim_circle if target == 'rim' else self.base_circle
+            per_point = ", ".join(f"{e:.2f}" for e in info['errors'])
+            self.log(f"{target.capitalize()} circle: Ø {circle[1] * 2 / 10:.2f} cm, "
+                     f"fit error {info['rms_error']:.2f} mm (worst {info['max_error']:.2f} mm, "
+                     f"point {info['worst_index'] + 1}), arc {info['arc_deg']:.0f}°; "
+                     f"distance of each point from the circle (mm): {per_point}")
+            for w in self.fit_warnings(info):
+                self.log(f"⚠ {target.capitalize()}: {w}")
+
+    def plane_fit_info(self, plane):
+        return self.rim_fit_info if plane == 'rim' else self.base_fit_info
+
+    @staticmethod
+    def fit_warnings(info):
+        """Warnings about a poor rim/base circle fit (the plane is set anyway)."""
+        warnings = []
+        if info is None:
+            return warnings
+        if info['n_points'] > 3 and (info['rms_error'] > FIT_RMS_WARN or info['max_error'] > FIT_MAX_WARN):
+            warnings.append(f"Poor fit – point {info['worst_index'] + 1} is {info['max_error']:.1f} mm off the "
+                            f"circle (marked in the 3D view). Re-pick the plane if it was a wrong click.")
+        if info['arc_deg'] < ARC_WARN:
+            warnings.append(f"Short arc ({info['arc_deg']:.0f}°) – the diameter is only an estimate. "
+                            f"Spread the points along more of the tip if possible.")
+        return warnings
 
     def _show_pick_message(self):
         name = "RIM" if self.picking_target == 'rim' else "BASE"
         n = len(self.pick_buffer)
-        self.plotter.add_text(f"Click 3 points on the tip of the {name}  ({n}/3)",
+        more = f"at least {3 - n} more" if n < 3 else "add more or click Finish"
+        self.plotter.add_text(f"Click points on the tip of the {name}: {n} picked ({more})",
                               position='upper_left', font_size=12, color='black', name='pick_msg')
 
     def _marker_size(self):
@@ -726,11 +957,12 @@ class PotteryStudio(QMainWindow):
         self.align_R = self.align_center = None
         self.aligned_points = None
         self.rim_circle = self.base_circle = None
+        self.rim_fit_info = self.base_fit_info = None
 
         if plane is not None and self.points_raw is not None:
             try:
-                R, c = pottery_processor.alignment_transform(
-                    *self.plane_points_raw(plane), points=self.points_raw, plane=plane)
+                R, c = pottery_processor.alignment_from_points(
+                    self.plane_points_raw(plane), points=self.points_raw, plane=plane)
                 self.align_R, self.align_center = R, c
                 self.aligned_points = pottery_processor.apply_alignment(self.points_raw, R, c)
             except Exception as e:
@@ -738,10 +970,15 @@ class PotteryStudio(QMainWindow):
 
         if self.points_raw is not None:
             try:
+                # Circles fitted to all picked points: (center, radius, normal) + fit quality
                 if self.rim_points_raw is not None:
-                    self.rim_circle = pottery_processor.circle_through_3_points(*self.to_display(self.rim_points_raw))
+                    *self.rim_circle, self.rim_fit_info = pottery_processor.fit_circle_3d(
+                        self.to_display(self.rim_points_raw))
+                    self.rim_circle = tuple(self.rim_circle)
                 if self.base_points_raw is not None:
-                    self.base_circle = pottery_processor.circle_through_3_points(*self.to_display(self.base_points_raw))
+                    *self.base_circle, self.base_fit_info = pottery_processor.fit_circle_3d(
+                        self.to_display(self.base_points_raw))
+                    self.base_circle = tuple(self.base_circle)
             except Exception as e:
                 QMessageBox.warning(self, "Planes", f"Could not compute a plane circle:\n{e}")
 
@@ -751,14 +988,18 @@ class PotteryStudio(QMainWindow):
         self.redraw_3d(reset_camera=reset_camera)
 
     def _update_info(self):
-        if self.rim_circle is not None:
-            self.lbl_rim.setText(f"Rim: ✓  Ø {self.rim_circle[1] * 2 / 10:.1f} cm")
-        else:
-            self.lbl_rim.setText("Rim: not set")
-        if self.base_circle is not None:
-            self.lbl_base.setText(f"Base: ✓  Ø {self.base_circle[1] * 2 / 10:.1f} cm")
-        else:
-            self.lbl_base.setText("Base: not set")
+        for name, circle, info, label in (('Rim', self.rim_circle, self.rim_fit_info, self.lbl_rim),
+                                          ('Base', self.base_circle, self.base_fit_info, self.lbl_base)):
+            if circle is None or info is None:
+                label.setText(f"{name}: not set")
+                continue
+            lines = [f"{name}: ✓  Ø {circle[1] * 2 / 10:.1f} cm · {info['n_points']} points"]
+            if info['n_points'] > 3:
+                lines.append(f"Fit error {info['rms_error']:.1f} mm · arc {info['arc_deg']:.0f}°")
+            else:
+                lines.append(f"Arc {info['arc_deg']:.0f}° · add more points to check the fit")
+            lines += [f"⚠ {w}" for w in self.fit_warnings(info)]
+            label.setText("\n".join(lines))
 
         plane = self.effective_alignment_plane()
         if self.aligned_points is None or plane is None:
@@ -779,12 +1020,21 @@ class PotteryStudio(QMainWindow):
         self.btn_load.setEnabled(not picking)
         self.grp_type.setEnabled(loaded and not picking)
 
-        self.btn_rim_plane.setEnabled(loaded and self.picking_target in (None, 'rim'))
-        self.btn_base_plane.setEnabled(loaded and self.picking_target in (None, 'base'))
-        self.btn_rim_plane.setChecked(self.picking_target == 'rim')
-        self.btn_base_plane.setChecked(self.picking_target == 'base')
-        self.btn_rim_plane.setText("Cancel Rim Picking" if self.picking_target == 'rim' else "Set Rim Plane")
-        self.btn_base_plane.setText("Cancel Base Picking" if self.picking_target == 'base' else "Set Base Plane")
+        # While picking, the plane's button finishes it (enabled from 3 points); the other plane waits
+        n = len(self.pick_buffer)
+        for target, btn in (('rim', self.btn_rim_plane), ('base', self.btn_base_plane)):
+            name = target.capitalize()
+            if self.picking_target == target:
+                btn.setEnabled(n >= 3)
+                btn.setChecked(True)
+                btn.setText(f"Finish {name} Plane ({n} points)")
+            else:
+                btn.setEnabled(loaded and not picking)
+                btn.setChecked(False)
+                btn.setText(f"Set {name} Plane")
+        self.btn_undo_point.setVisible(picking)
+        self.btn_cancel_pick.setVisible(picking)
+        self.btn_undo_point.setEnabled(n > 0)
 
         # Only planes that are set can be used for alignment
         self.grp_align.setEnabled(loaded and not picking)
@@ -828,8 +1078,312 @@ class PotteryStudio(QMainWindow):
         self.btn_restore.setEnabled(removed > 0)
         self.btn_restore.setText(f"Restore Removed Points ({removed:,})" if removed else "Restore Removed Points")
         self.grp_finish.setEnabled(has_profile)
+        self.grp_texture.setEnabled(has_profile)
         self.btn_texture.setChecked(self.interaction == 'texture')
         self.btn_undo_texture.setEnabled(bool(self.texture_lines_uv))
+        self._update_material_controls()
+        self._update_treat_controls()
+
+    # ------------------------------------------------------------------ Section material (raster)
+    def _update_material_controls(self):
+        """Shows the current material's settings; ceramic (solid black) has none."""
+        params = self.material_params[self.material]
+        patterned = self.material != 'ceramic'
+        for spin, key in ((self.spin_mat_spacing, 'spacing'), (self.spin_mat_width, 'width'),
+                          (self.spin_mat_angle, 'angle')):
+            spin.blockSignals(True)
+            if patterned:
+                spin.setValue(params[key])
+            spin.setEnabled(patterned)
+            spin.blockSignals(False)
+        for btn in self.mat_dir_buttons:
+            btn.setEnabled(patterned)
+
+    def on_material_changed(self, _index=None):
+        self.material = self.combo_material.currentData()
+        self.log(f"Section material: {MATERIALS[self.material]['label']}")
+        self._update_material_controls()
+        self.dirty_views.add('scheme')
+        self._render_dirty_views()
+
+    def on_material_param_changed(self, *_):
+        if self.material == 'ceramic':
+            return
+        params = self.material_params[self.material]
+        params['spacing'] = self.spin_mat_spacing.value()
+        params['width'] = self.spin_mat_width.value()
+        params['angle'] = self.spin_mat_angle.value()
+        self.scheme_timer.start()
+
+    def _redraw_scheme_now(self):
+        self.dirty_views.add('scheme')
+        self._render_dirty_views()
+
+    def _fill_section(self, ax, poly_d):
+        """Fills a section (drawing coordinates) with the chosen material: solid black for ceramic,
+        else white with the material's line pattern and a black outline."""
+        for poly in _polygons(poly_d):
+            # The section's extent counts for the view limits (the fills below do not)
+            minx, miny, maxx, maxy = poly.bounds
+            ax.plot([minx, maxx], [miny, maxy], visible=False)
+            if self.material == 'ceramic':
+                self._fill_rings(ax, [poly.exterior], 'black')
+                self._fill_rings(ax, poly.interiors, 'white')
+                continue
+            p = self.material_params[self.material]
+            # White first: covers what is behind the section (e.g. the handle roots)
+            self._fill_rings(ax, [poly.exterior], 'white')
+            angles = [p['angle'], p['angle'] + 90] if p.get('cross') else [p['angle']]
+            # Dashes scale with the spacing, so the Spacing control changes the whole pattern's density
+            dash = p['dash'] * p['spacing'] if p.get('dash') else None
+            gap = p['gap'] * p['spacing'] if p.get('gap') else None
+            segs = []
+            for a in angles:
+                segs += pottery_processor.hatch_segments(poly, p['spacing'], a, dash=dash, gap=gap)
+            if segs:
+                ax.add_collection(LineCollection(segs, colors='black', linewidths=p['width'], capstyle='butt'), autolim=False)
+            for ring in [poly.exterior, *poly.interiors]:
+                ax.plot(*ring.xy, 'k-', lw=1.0)
+
+    @staticmethod
+    def _fill_rings(ax, rings, color):
+        """Filled rings as one PolyCollection – much faster than ax.fill for scanned outlines with
+        thousands of points (ax.fill measures every point for the view limits)."""
+        verts = [np.asarray(r.coords) for r in rings]
+        if verts:
+            ax.add_collection(PolyCollection(verts, facecolors=color, edgecolors='none', linewidths=0),
+                              autolim=False)
+
+    # ------------------------------------------------------------------ Surface treatments
+    # The controls show the selected area's settings (changes apply to it at once); with no area
+    # selected they are the settings for the next lasso of the chosen type.
+    def _selected_treatment(self):
+        row = self.list_treat.currentRow()
+        return self.treatments[row] if 0 <= row < len(self.treatments) else None
+
+    @staticmethod
+    def _treat_text(t):
+        side = "outside" if t['kind'] == 'outside' else "inside"
+        return f"{TREATMENTS[t['type']]['label']} · {side} · {t['spacing']:.1f} mm"
+
+    def _refresh_treat_list(self, select=-1):
+        self.list_treat.blockSignals(True)
+        self.list_treat.clear()
+        for t in self.treatments:
+            self.list_treat.addItem(self._treat_text(t))
+        self.list_treat.setCurrentRow(select)
+        self.list_treat.blockSignals(False)
+        self._update_treat_controls()
+
+    def _update_treat_controls(self):
+        sel = self._selected_treatment()
+        ttype = sel['type'] if sel is not None else self.combo_treat.currentData()
+        params = sel if sel is not None else self.treat_defaults[ttype]
+        has_angle = TREATMENTS[ttype]['angle'] is not None
+        has_irr = TREATMENTS[ttype]['irregularity'] is not None
+        for spin, key, enabled in ((self.spin_tr_spacing, 'spacing', True), (self.spin_tr_width, 'width', True),
+                                   (self.spin_tr_angle, 'angle', has_angle),
+                                   (self.spin_tr_irr, 'irregularity', has_irr)):
+            spin.blockSignals(True)
+            if params.get(key) is not None:
+                spin.setValue(params[key])
+            spin.setEnabled(enabled)
+            spin.blockSignals(False)
+        for btn in self.tr_dir_buttons:
+            btn.setEnabled(has_angle)
+        self.lbl_tr_width.setText("Dot Size:" if ttype == 'white_slip' else "Line Width:")
+        self.btn_lasso_treat.setChecked(self.interaction == 'treatment')
+        self.btn_new_pattern.setEnabled(sel is not None and has_irr)
+        self.btn_delete_treat.setEnabled(sel is not None)
+
+    def on_treat_type_changed(self, _index=None):
+        # Choosing a type prepares the next area: the selection is cleared
+        self._refresh_treat_list(-1)
+        self.dirty_views.add('scheme')
+        self._render_dirty_views()
+
+    def on_treat_selected(self, row):
+        sel = self._selected_treatment()
+        if sel is not None:
+            self.combo_treat.blockSignals(True)
+            self.combo_treat.setCurrentIndex(self.combo_treat.findData(sel['type']))
+            self.combo_treat.blockSignals(False)
+        self._update_treat_controls()
+        self.dirty_views.add('scheme')
+        self._render_dirty_views()
+
+    def on_treat_param_changed(self, *_):
+        sel = self._selected_treatment()
+        target = sel if sel is not None else self.treat_defaults[self.combo_treat.currentData()]
+        target['spacing'] = self.spin_tr_spacing.value()
+        target['width'] = self.spin_tr_width.value()
+        if self.spin_tr_angle.isEnabled():
+            target['angle'] = self.spin_tr_angle.value()
+        if self.spin_tr_irr.isEnabled():
+            target['irregularity'] = self.spin_tr_irr.value()
+        if sel is not None:
+            self.list_treat.item(self.list_treat.currentRow()).setText(self._treat_text(sel))
+            self.scheme_timer.start()
+
+    def new_treat_pattern(self):
+        sel = self._selected_treatment()
+        if sel is not None:
+            sel['seed'] = int(np.random.default_rng().integers(0, 2 ** 31))
+            self.dirty_views.add('scheme')
+            self._render_dirty_views()
+
+    def delete_treatment(self):
+        row = self.list_treat.currentRow()
+        if 0 <= row < len(self.treatments):
+            t = self.treatments.pop(row)
+            self.log(f"Surface treatment deleted: {self._treat_text(t)}")
+        self._refresh_treat_list(-1)
+        self.dirty_views.add('scheme')
+        self._render_dirty_views()
+
+    def add_treatment(self, lasso_uv):
+        """New area from a lasso on the Scheme. Its kind (outside/inside) is the side of the axis
+        where most of the lasso lies; surfaces of the other kind inside it get the mirrored direction."""
+        ttype = self.combo_treat.currentData()
+        lasso_uv = np.asarray(lasso_uv, dtype=float)
+        kind = 'outside' if Polygon(lasso_uv).centroid.x < 0 else 'inside'
+        t = dict(self.treat_defaults[ttype], type=ttype, lasso_uv=lasso_uv, kind=kind,
+                 seed=int(np.random.default_rng().integers(0, 2 ** 31)))
+        if t['angle'] is not None and kind == 'inside':
+            t['angle'] = (180 - t['angle']) % 180     # defaults are for the outside ('\' -> '/')
+        lasso = pottery_processor.make_valid(Polygon(lasso_uv))
+        if not any(not region.intersection(lasso).is_empty for region, _ in self._surface_regions()):
+            self.lbl_treat.setText("⚠ The lasso does not cover the vessel – nothing was added.")
+            return
+        self.treatments.append(t)
+        self.lbl_treat.setText("")
+        self.log(f"Surface treatment added: {self._treat_text(t)}")
+        self._refresh_treat_list(len(self.treatments) - 1)
+        self.dirty_views.add('scheme')
+        self._render_dirty_views()
+
+    def _surface_regions(self):
+        """Where surface textures may be drawn (uv): list of (geometry, 'outside' / 'inside').
+        Outside: the left half's external view and the handle(s). Inside: the right half between
+        the axis and the section's inner wall. Both are kept below the rim line (handles are not).
+        Cached while the geometry it is built from stays the same (see _regions_key)."""
+        key = self._regions_key()
+        cache = getattr(self, '_regions_cache', None)
+        if cache is not None and self._same_key(cache[0], key):
+            return cache[1]
+        regions = self._compute_surface_regions()
+        self._regions_cache = (key, regions)
+        return regions
+
+    def _regions_key(self):
+        """The objects the surface regions depend on. The key holds references to them, so a
+        match by identity ('is') always means the very same geometry."""
+        return (self.frame, self.solid_poly, self.handle_outline_uv, self.left_region_uv,
+                self.rim_circle, self.chk_symmetrical.isChecked(), self.handle_on_left)
+
+    @staticmethod
+    def _same_key(a, b):
+        return len(a) == len(b) and all(x is y for x, y in zip(a, b))
+
+    def _compute_surface_regions(self):
+        regions = []
+        if self.frame is None:
+            return regions
+        polys = _polygons(self.solid_poly)
+        make_valid = pottery_processor.make_valid
+        rim_left, rim_right = self.rim_points_uv()
+        rim_v = pottery_processor.rim_line_v(rim_left, rim_right)
+        try:
+            # Outer wall of the right half (uv, bottom -> top)
+            outer = None
+            if polys:
+                outer = self.diag.get('outer_coords')
+                if outer is None or self.diag.get('skipped_steps'):
+                    outer = pottery_processor.outer_wall_coords(max(polys, key=lambda p: p.area))
+            if outer is not None and len(outer) >= 2:
+                top_axis = rim_v(0.0) if rim_v is not None else outer[-1][1]
+                span = np.ptp(outer[:, 0]) + np.ptp(outer[:, 1]) + 50.0
+                v_min = outer[:, 1].min() - span
+                clip_below = pottery_processor.below_rim_clip(rim_v, -span, span, v_min) if rim_v is not None else None
+
+                def clip(geom, side):
+                    half = Polygon([(0, v_min), (side * span, v_min), (side * span, v_min + 3 * span),
+                                    (0, v_min + 3 * span)])
+                    geom = make_valid(geom).intersection(half)
+                    return geom.intersection(clip_below) if clip_below is not None else geom
+
+                # Inside: the right half's silhouette minus the section (and the handle)
+                silhouette = Polygon([(0.0, outer[0][1]), *map(tuple, outer), (0.0, top_axis)])
+                inside = clip(silhouette, +1)
+                for p in polys:
+                    inside = inside.difference(p)
+                if self.handle_outline_uv is not None:
+                    inside = inside.difference(self.handle_outline_uv)
+                if not inside.is_empty:
+                    regions.append((inside, 'inside'))
+                # Outside, symmetrical: the mirrored outer wall closed at the axis
+                if self.chk_symmetrical.isChecked():
+                    mirrored = pottery_processor.mirror_uv(outer)
+                    left = clip(Polygon([(0.0, outer[0][1]), *map(tuple, mirrored), (0.0, top_axis)]), -1)
+                    if not left.is_empty:
+                        regions.append((left, 'outside'))
+            if not self.chk_symmetrical.isChecked() and self.left_region_uv is not None:
+                regions.append((self.left_region_uv, 'outside'))
+            if self.handle_outline_uv is not None:
+                regions.append((self.handle_outline_uv, 'outside'))
+                if self.handle_on_left and self.chk_symmetrical.isChecked():
+                    regions.append((pottery_processor.mirror_uv(self.handle_outline_uv), 'outside'))
+        except Exception as e:
+            self.log(f"Surface regions error: {e}")
+        return regions
+
+    def _draw_treatments(self, ax, fr):
+        """Draws every treatment area: its lasso clipped to the vessel surface, with its pattern."""
+        if not self.treatments:
+            return
+        regions = self._surface_regions()
+        key = self._regions_key()
+        make_valid = pottery_processor.make_valid
+        for t in self.treatments:
+            # The lasso clipped to the vessel surface (drawing coordinates), cached per area
+            cached = t.get('_areas')
+            if cached is None or not self._same_key(cached[0], key):
+                lasso = make_valid(Polygon(t['lasso_uv']))
+                areas = []
+                for region, kind in regions:
+                    area = region.intersection(lasso)
+                    if not area.is_empty:
+                        areas.append((pottery_processor.geometry_uv_to_drawing(area, fr), kind))
+                t['_areas'] = cached = (key, areas)
+            for area_d, kind in cached[1]:
+                angle = t['angle']
+                if angle is not None and kind != t['kind']:
+                    angle = (180 - angle) % 180
+                ttype = t['type']
+                if ttype in ('slip', 'burnish_slip'):
+                    if ttype == 'slip':
+                        sp, w, a = t['spacing'], t['width'], angle
+                    else:   # the slip layer: very dense thin diagonals, direction by side
+                        sp, w = t['spacing'] * BOS_SLIP_SPACING, BOS_SLIP_WIDTH
+                        a = 135 if kind == 'outside' else 45
+                    segs = pottery_processor.hatch_segments(area_d, sp, a)
+                    if segs:
+                        ax.add_collection(LineCollection(segs, colors='black', linewidths=w, capstyle='butt'), autolim=False)
+                if ttype in ('burnish', 'burnish_slip'):
+                    segs, wf = pottery_processor.burnish_segments(area_d, t['spacing'], angle,
+                                                                  t['irregularity'], seed=t['seed'])
+                    if segs:
+                        ax.add_collection(LineCollection(segs, colors='black', linewidths=t['width'] * wf,
+                                                         capstyle='round'), autolim=False)
+                if ttype == 'white_slip':
+                    pts = pottery_processor.surface_dots(area_d, t['spacing'], t['irregularity'], seed=t['seed'])
+                    if len(pts):
+                        ax.scatter(pts[:, 0], pts[:, 1], s=t['width'] ** 2, c='black', marker='o', linewidths=0)
+        # The selected area's lasso (helper marking, never saved)
+        sel = self._selected_treatment()
+        if sel is not None and not self._exporting:
+            d = pottery_processor.uv_to_drawing(np.vstack([sel['lasso_uv'], sel['lasso_uv'][:1]]), fr)
+            ax.plot(d[:, 0], d[:, 1], '--', color=PICK_COLOR, lw=1)
 
     # ------------------------------------------------------------------ 3D view
     def redraw_3d(self, reset_camera=False):
@@ -857,6 +1411,13 @@ class PotteryStudio(QMainWindow):
                                       name=f'{name}_circle', pickable=False)
                 self.plotter.add_mesh(pv.Sphere(radius=r * 0.8, center=circle[0]), color=color,
                                       name=f'{name}_center', pickable=False)
+                # Poor fit: a translucent orange halo around the point farthest from the circle
+                info = self.plane_fit_info(name)
+                if info is not None and info['n_points'] > 3 and (
+                        info['rms_error'] > FIT_RMS_WARN or info['max_error'] > FIT_MAX_WARN):
+                    worst = self.to_display(plane_pts)[info['worst_index']]
+                    self.plotter.add_mesh(pv.Sphere(radius=r * 2.2, center=worst), color=PICK_COLOR,
+                                          opacity=0.45, name=f'{name}_worst', pickable=False)
 
         self._draw_slice_3d()
 
@@ -1113,9 +1674,15 @@ class PotteryStudio(QMainWindow):
 
     # ------------------------------------------------------------------ Texture lines & saving
     def _reset_texture(self, reason=None):
+        """Forgets the texture lines and the surface treatment areas (stored in uv of the old frame)."""
         if reason and self.texture_lines_uv:
             self.log(f"Texture lines cleared because {reason}.")
+        if reason and self.treatments:
+            self.log(f"Surface treatments cleared because {reason}.")
         self.texture_lines_uv = []
+        self.treatments = []
+        if hasattr(self, 'list_treat'):
+            self._refresh_treat_list(-1)
 
     def undo_texture_line(self):
         if self.texture_lines_uv:
@@ -1175,7 +1742,7 @@ class PotteryStudio(QMainWindow):
             mode = None
         self.interaction = mode
         self._line_start = None
-        if mode in ('section', 'texture'):
+        if mode in ('section', 'texture', 'treatment'):
             self.tabs.setCurrentIndex(1)
         elif mode is not None and self.tabs.currentIndex() not in (1, 2):
             self.tabs.setCurrentIndex(1)
@@ -1191,10 +1758,12 @@ class PotteryStudio(QMainWindow):
                 old.disconnect_events()
             except Exception:
                 pass
-        if self.interaction not in ('handle', 'noise'):
+        if self.interaction not in ('handle', 'noise', 'treatment'):
             return
+        if self.interaction == 'treatment' and which != 'scheme':
+            return   # treatment areas are drawn on the Scheme only
         ax = self.ax_scheme if which == 'scheme' else self.ax_step
-        color = '#d9534f' if self.interaction == 'handle' else '#f0ad4e'
+        color = {'handle': '#d9534f', 'noise': '#f0ad4e', 'treatment': '#2e6fd8'}[self.interaction]
         self.selectors[which] = LassoSelector(
             ax, lambda verts, w=which: self.on_lasso(verts, w), props={'color': color, 'linewidth': 2})
 
@@ -1204,6 +1773,11 @@ class PotteryStudio(QMainWindow):
         verts = np.asarray(verts, dtype=float)
         # The scheme is in drawing coordinates, the Step Inspector in uv
         lasso_uv = pottery_processor.drawing_to_uv(verts, self.frame) if which == 'scheme' else verts
+        if self.interaction == 'treatment':
+            # The tool stays on for more areas until its button is clicked again
+            if which == 'scheme':
+                self.add_treatment(lasso_uv)
+            return
         if self.interaction == 'handle':
             if np.all(lasso_uv[:, 0] < 0):
                 self.lbl_handle.setText("⚠ Lasso the handle on the right side of the scheme.")
@@ -1304,11 +1878,13 @@ class PotteryStudio(QMainWindow):
         """Non-symmetrical vessels: outline of the real left half (computed per angle).
         Symmetrical vessels are mirrored at drawing time and need nothing here."""
         self.left_lines_uv = []
+        self.left_region_uv = None
         if self.frame is None or self.chk_symmetrical.isChecked():
             return
         try:
             rim_v = pottery_processor.rim_line_v(*self.rim_points_uv())
-            self.left_lines_uv = pottery_processor.half_view_outline(self.active_points(), self.frame, rim_v=rim_v)
+            self.left_lines_uv, self.left_region_uv = pottery_processor.half_view(
+                self.active_points(), self.frame, rim_v=rim_v)
         except Exception as e:
             self.log(f"Left side error: {e}")
 
@@ -1341,13 +1917,13 @@ class PotteryStudio(QMainWindow):
         if self.handle_outline_uv is not None:
             self._plot_outline(ax, self.handle_outline_uv, fr)
 
+        # Surface treatments (slip / burnish), before the section so the section covers the handle roots
+        self._draw_treatments(ax, fr)
+
         # Right side: filled cross-section
         polys = _polygons(self.solid_poly)
         for poly in polys:
-            d = pottery_processor.geometry_uv_to_drawing(poly, fr)
-            ax.fill(*d.exterior.xy, color='black')
-            for interior in d.interiors:
-                ax.fill(*interior.xy, color='white')
+            self._fill_section(ax, pottery_processor.geometry_uv_to_drawing(poly, fr))
         if not polys:
             pts = pottery_processor.uv_to_drawing(self.profile_uv, fr)
             ax.plot(pts[:, 0], pts[:, 1], 'k.', markersize=1)
@@ -1393,7 +1969,7 @@ class PotteryStudio(QMainWindow):
         x0, y0, x1, y1 = ax.dataLim.x0, ax.dataLim.y0, ax.dataLim.x1, ax.dataLim.y1
         height = max(y1 - y0, 1.0)
 
-        # Rim diameter (only when the rim was set with 3 points)
+        # Rim diameter (only when the rim plane was set with picked points)
         text_top = y1
         if self.rim_circle is not None and rim_left is not None:
             seg = pottery_processor.uv_to_drawing([rim_left, rim_right], fr)
@@ -1451,7 +2027,7 @@ class PotteryStudio(QMainWindow):
         gap = max(8.0, 0.6 * np.ptp(sec_d[:, 1]))
         center = np.array([mid[0], top + gap + (sec_d[:, 1].max() - sec_d[:, 1].min()) / 2])
         sec_d = sec_d - (sec_d.max(axis=0) + sec_d.min(axis=0)) / 2 + center
-        ax.fill(sec_d[:, 0], sec_d[:, 1], color='black')
+        self._fill_section(ax, Polygon(sec_d))
         ax.plot([mid[0], mid[0]], [mid[1], sec_d[:, 1].min()], 'k--', lw=0.6)
         # Cut marks: the drawn line, limited to the handle's width
         half = (poly.bounds[2] - poly.bounds[0]) / 2 + 2.0

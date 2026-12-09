@@ -661,6 +661,102 @@ def circle_through_3_points(p1, p2, p3):
     return center, radius, normal
 
 
+def fit_plane(points):
+    """
+    Least-squares plane through 3 or more 3D points.
+    Returns (centroid, unit normal with +Z side up). Raises ValueError if the points are on one line.
+    """
+    pts = np.asarray(points, dtype=float)
+    if len(pts) < 3:
+        raise ValueError("At least 3 points are needed")
+    centroid = pts.mean(axis=0)
+    _, s, vt = np.linalg.svd(pts - centroid)
+    # The points must spread in two directions, else the plane is undefined
+    if s[1] < 1e-6 * max(s[0], 1e-12) or s[1] < 1e-9:
+        raise ValueError("Points are collinear")
+    normal = vt[2] / np.linalg.norm(vt[2])
+    if normal[2] < 0:
+        normal = -normal
+    return centroid, normal
+
+
+def fit_circle_3d(points):
+    """
+    Circle fitted to 3 or more 3D points picked on the tip of a rim or base.
+    3 points: the exact circle through them (as circle_through_3_points).
+    More points: least-squares plane (fit_plane), then a least-squares circle of the
+    points projected onto that plane (algebraic start, geometric refinement).
+
+    Returns (center, radius, normal, info); normal points up (+Z side).
+    info: 'n_points', 'errors' (each point's distance from the fitted circle in 3D, mm),
+          'rms_error', 'max_error', 'worst_index', 'arc_deg' (part of the circle the points span).
+    """
+    pts = np.asarray(points, dtype=float)
+    if len(pts) < 3:
+        raise ValueError("At least 3 points are needed")
+    if len(pts) == 3:
+        center, radius, normal = circle_through_3_points(*pts)
+    else:
+        centroid, normal = fit_plane(pts)
+        ref = np.array([1.0, 0.0, 0.0]) if abs(normal[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        b1 = np.cross(normal, ref)
+        b1 = b1 / np.linalg.norm(b1)
+        b2 = np.cross(normal, b1)
+        rel = pts - centroid
+        xy = np.column_stack((rel @ b1, rel @ b2))
+        # Algebraic (Kasa) fit: x² + y² + D x + E y + F = 0
+        A = np.column_stack((xy[:, 0], xy[:, 1], np.ones(len(xy))))
+        rhs = -(xy[:, 0] ** 2 + xy[:, 1] ** 2)
+        (D, E, F), *_ = np.linalg.lstsq(A, rhs, rcond=None)
+        c0 = np.array([-D / 2.0, -E / 2.0])
+        # Geometric refinement: minimise the distances to the circle
+        res = least_squares(lambda c: np.hypot(*(xy - c).T) - np.hypot(*(xy - c).T).mean(), c0)
+        c2 = res.x
+        radius = float(np.hypot(*(xy - c2).T).mean())
+        if not np.isfinite(radius) or radius <= 0:
+            raise ValueError("The circle could not be fitted")
+        center = centroid + c2[0] * b1 + c2[1] * b2
+
+    # Distance of each point from the fitted circle in 3D (in-plane and out-of-plane parts)
+    rel = pts - center
+    h = rel @ normal
+    in_plane = np.linalg.norm(rel - np.outer(h, normal), axis=1)
+    errors = np.hypot(in_plane - radius, h)
+
+    # Arc covered by the points: 360° minus the largest angular gap between neighbouring points
+    ref = np.array([1.0, 0.0, 0.0]) if abs(normal[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    b1 = np.cross(normal, ref)
+    b1 = b1 / np.linalg.norm(b1)
+    b2 = np.cross(normal, b1)
+    ang = np.sort(np.degrees(np.arctan2(rel @ b2, rel @ b1)) % 360.0)
+    gaps = np.diff(np.concatenate([ang, [ang[0] + 360.0]]))
+    arc = float(360.0 - gaps.max())
+
+    info = {
+        'n_points': int(len(pts)),
+        'errors': errors,
+        'rms_error': float(np.sqrt(np.mean(errors ** 2))),
+        'max_error': float(errors.max()),
+        'worst_index': int(np.argmax(errors)),
+        'arc_deg': arc,
+    }
+    return np.asarray(center, dtype=float), float(radius), np.asarray(normal, dtype=float), info
+
+
+def alignment_from_points(plane_points, points=None, plane='base'):
+    """
+    Like alignment_transform(), but for 3 or more picked points: the plane is the
+    least-squares plane through them (fit_plane). With 3 points the result equals
+    alignment_transform(). Returns (R, center); apply it with apply_alignment().
+    """
+    center, normal = fit_plane(plane_points)
+    if points is not None and len(points) > 0:
+        side = np.median(np.dot(np.asarray(points) - center, normal))
+        if (plane == 'base' and side < 0) or (plane == 'rim' and side > 0):
+            normal = -normal
+    return rotation_between(normal, [0.0, 0.0, 1.0]), center
+
+
 def build_symmetry_axis(mode, rim_circle=None, base_circle=None):
     """
     Builds the symmetry axis in aligned coordinates.
@@ -890,10 +986,18 @@ def half_view_outline(points, frame, rim_v=None, ratio=0.1, resolution=1.0):
     clipped at the axis and at the rim line (rim_v: function u -> v, optional).
     Returns a list of LineStrings.
     """
+    return half_view(points, frame, rim_v=rim_v, ratio=ratio, resolution=resolution)[0]
+
+
+def half_view(points, frame, rim_v=None, ratio=0.1, resolution=1.0):
+    """
+    Like half_view_outline(), but returns (lines, region): region is the clipped area of the
+    left half's external view (uv polygon, or None) – the outside surface, e.g. for textures.
+    """
     left = extract_axis_half(points, frame, 'left')
     poly = outline_polygon(left, ratio=ratio, resolution=resolution, allow_holes=True)
     if poly is None:
-        return []
+        return [], None
     u_min = left[:, 0].min() - 10.0
     v_min = left[:, 1].min() - 10.0
     if rim_v is not None:
@@ -905,7 +1009,111 @@ def half_view_outline(points, frame, rim_v=None, ratio=0.1, resolution=1.0):
     lines = []
     for ring in [poly.exterior, *poly.interiors]:
         lines.extend(_line_parts(LineString(ring.coords).intersection(clip)))
-    return lines
+    region = make_valid(poly.intersection(clip))
+    return lines, (None if region.is_empty else region)
+
+
+def below_rim_clip(rim_v, u_min, u_max, v_min):
+    """
+    Polygon (uv) of everything between u_min and u_max that lies below the rim line
+    (rim_v: function u -> v) and above v_min. Used to keep surface textures under the rim.
+    """
+    return Polygon([(u_min, v_min), (u_max, v_min), (u_max, rim_v(u_max)), (u_min, rim_v(u_min))])
+
+
+def _row_rng(seed, k):
+    """Random generator for one pattern row; the same seed and row always give the same numbers,
+    so a random pattern does not change when its area changes."""
+    return np.random.default_rng([int(seed) & 0xffffffff, int(k) + 1_000_000])
+
+
+def burnish_segments(region, spacing, angle_deg, irregularity=0.5, seed=0, extent=1000.0):
+    """
+    Dense burnish: rows of broken, uneven strokes (as drawn by hand), clipped to a 2D region.
+    spacing: distance between rows (mm); angle_deg: direction of the strokes (0 = horizontal);
+    irregularity 0..1: 0 = regular dashed rows, 1 = very uneven strokes, gaps and wobble.
+    Returns (segments as a list of 2x2 arrays, width factor per segment).
+    """
+    if region is None or region.is_empty or spacing <= 0:
+        return [], np.empty(0)
+    irr = float(np.clip(irregularity, 0.0, 1.0))
+    minx, miny, maxx, maxy = region.bounds
+    t = np.radians(angle_deg)
+    d = np.array([np.cos(t), np.sin(t)])
+    n = np.array([-np.sin(t), np.cos(t)])
+    corners = np.array([[minx, miny], [minx, maxy], [maxx, miny], [maxx, maxy]])
+    cn, cd = corners @ n, corners @ d
+    ks = np.arange(np.floor(cn.min() / spacing) - 1, np.ceil(cn.max() / spacing) + 2)
+    if len(ks) > 4000:
+        return [], np.empty(0)
+    mean_period = spacing * (4.0 + 0.3)
+    count = int(np.ceil(2 * extent / mean_period * 1.5)) + 10
+    segs, widths = [], []
+    for k in ks:
+        rng = _row_rng(seed, k)
+        u = rng.random((count, 5))
+        dash = spacing * (4.0 + irr * 6.0 * (u[:, 0] - 0.4))           # stroke length
+        dash = np.maximum(dash, spacing * 0.6)
+        gap = spacing * (0.3 + irr * 1.5 * u[:, 1])                       # gap after it
+        start = -extent + np.concatenate([[0.0], np.cumsum(dash + gap)[:-1]])
+        sel = (start + dash >= cd.min()) & (start <= cd.max())
+        if not np.any(sel):
+            continue
+        s0, ln = start[sel], dash[sel]
+        off = k * spacing + irr * 0.25 * spacing * (u[sel, 2] - 0.5)       # small row wobble
+        tilt = np.radians(irr * 3.0 * (u[sel, 3] - 0.5))                  # small angle wobble
+        a = np.outer(s0, d) + np.outer(off, n)
+        dirs = np.outer(np.cos(tilt), d) + np.outer(np.sin(tilt), n)
+        b = a + dirs * ln[:, None]
+        segs.append(np.stack([a, b], axis=1))
+        widths.append(1.0 + irr * 0.8 * (u[sel, 4] - 0.5))
+    if not segs:
+        return [], np.empty(0)
+    segs = np.concatenate(segs)
+    widths = np.concatenate(widths)
+    shapely.prepare(region)
+    # Strokes entirely inside the region need no clipping (most of them)
+    lines = shapely.linestrings(segs)
+    inside = shapely.contains(region, lines)
+    out = list(segs[inside])
+    out_w = list(widths[inside])
+    segs, widths, lines = segs[~inside], widths[~inside], lines[~inside]
+    clipped = shapely.intersection(lines, region)
+    for geom, w in zip(clipped, widths):
+        for part in _line_parts(geom):
+            c = np.asarray(part.coords)
+            out.append(np.array([c[0], c[-1]]))
+            out_w.append(w)
+    return out, np.array(out_w)
+
+
+def surface_dots(region, spacing, irregularity=0.8, seed=0, extent=1000.0):
+    """
+    White slip: scattered dots inside a 2D region. Dots sit on a staggered grid (spacing mm),
+    moved randomly by up to irregularity × spacing / 2. Returns Nx2 points.
+    """
+    if region is None or region.is_empty or spacing <= 0:
+        return np.empty((0, 2))
+    irr = float(np.clip(irregularity, 0.0, 1.0))
+    minx, miny, maxx, maxy = region.bounds
+    rows = np.arange(np.floor(miny / spacing) - 1, np.ceil(maxy / spacing) + 2)
+    n_cols = int(np.ceil(2 * extent / spacing)) + 1
+    if len(rows) * n_cols > 3_000_000:
+        return np.empty((0, 2))
+    j0 = int(np.floor((minx + extent) / spacing)) - 1
+    j1 = int(np.ceil((maxx + extent) / spacing)) + 1
+    pts = []
+    for k in rows:
+        rng = _row_rng(seed, k)
+        jit = rng.random((n_cols, 2))[max(j0, 0):max(j1, 0)] - 0.5
+        j = np.arange(max(j0, 0), max(j1, 0))
+        x = -extent + (j + (int(k) % 2) * 0.5) * spacing + irr * spacing * jit[:, 0]
+        y = k * spacing + irr * spacing * jit[:, 1]
+        pts.append(np.column_stack((x, y)))
+    if not pts:
+        return np.empty((0, 2))
+    pts = np.concatenate(pts)
+    return pts[shapely.contains_xy(region, pts[:, 0], pts[:, 1])]
 
 
 def lasso_point_mask(points, frame, lasso_uv, side='right', slab=None):
@@ -1175,6 +1383,59 @@ def scanned_section(mesh, frame, axis_top_v=None, res=0.2, close_px=2):
         return None, raw
     poly = make_valid(shapely.unary_union(keep_faces).simplify(res / 2))
     return poly, raw
+
+
+def hatch_segments(region, spacing, angle_deg, dash=None, gap=None, max_lines=4000):
+    """
+    Parallel line pattern clipped to a 2D region (shapely geometry, holes respected).
+    Used for the section rasters (stone, faience, metal, bone) in drawing coordinates (mm).
+
+    spacing:   distance between neighbouring lines (mm)
+    angle_deg: direction of the lines, counter-clockwise from horizontal
+               (0 = horizontal, 90 = vertical, 45 = '/', 135 = '\\')
+    dash, gap: if both are given, each line is cut into dashes of length `dash` with `gap`
+               between them, neighbouring lines shifted by half a period (staggered).
+    The lines are anchored to a fixed grid (not to the region), so the pattern does not
+    shift when the region changes slightly.
+    Returns a list of 2x2 arrays (segments).
+    """
+    if region is None or region.is_empty or spacing is None or spacing <= 0:
+        return []
+    minx, miny, maxx, maxy = region.bounds
+    cx, cy = (minx + maxx) / 2.0, (miny + maxy) / 2.0
+    half = np.hypot(maxx - minx, maxy - miny) / 2.0 + spacing
+    t = np.radians(angle_deg)
+    d = np.array([np.cos(t), np.sin(t)])     # along the lines
+    n = np.array([-np.sin(t), np.cos(t)])    # across the lines
+    cn, cd = cx * n[0] + cy * n[1], cx * d[0] + cy * d[1]
+    ks = np.arange(np.floor((cn - half) / spacing), np.ceil((cn + half) / spacing) + 1)
+    if len(ks) > max_lines:
+        return []
+    base = np.outer(ks * spacing, n) + cd * d
+    lines = shapely.linestrings(np.stack([base - half * d, base + half * d], axis=1))
+    shapely.prepare(region)
+    clipped = shapely.intersection(lines, region)
+
+    segments = []
+    period = (dash + gap) if (dash and gap) else None
+    for k, geom in zip(ks, clipped):
+        for part in _line_parts(geom):
+            c = np.asarray(part.coords)
+            p0, p1 = c[0], c[-1]
+            if not period:
+                segments.append(np.array([p0, p1]))
+                continue
+            # Dashes on the global grid along the line, odd lines shifted by half a period
+            s0, s1 = np.dot(p0, d), np.dot(p1, d)
+            if s0 > s1:
+                s0, s1, p0 = s1, s0, p1
+            shift = (int(k) % 2) * period / 2.0
+            m0 = np.floor((s0 - shift) / period)
+            for start in np.arange(m0, np.ceil((s1 - shift) / period) + 1) * period + shift:
+                a, b = max(start, s0), min(start + dash, s1)
+                if b - a > 1e-6:
+                    segments.append(np.array([p0 + (a - s0) * d, p0 + (b - s0) * d]))
+    return segments
 
 
 def run_scanned_profile(mesh, frame, axis_top_v=None):
