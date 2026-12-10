@@ -597,6 +597,9 @@ class PotteryStudio(QMainWindow):
         self.list_treat = QListWidget()
         self.list_treat.setMaximumHeight(self.fontMetrics().height() * 6)
         self.list_treat.currentRowChanged.connect(self.on_treat_selected)
+        # Clicking the selected area again deselects it
+        self._treat_row_changed = False
+        self.list_treat.itemClicked.connect(self.on_treat_clicked)
         texture_layout.addWidget(self.list_treat)
         self.btn_delete_treat = QPushButton("Delete Area")
         self.btn_delete_treat.clicked.connect(self.delete_treatment)
@@ -1173,6 +1176,7 @@ class PotteryStudio(QMainWindow):
             self.list_treat.addItem(self._treat_text(t))
         self.list_treat.setCurrentRow(select)
         self.list_treat.blockSignals(False)
+        self._treat_row_changed = False
         self._update_treat_controls()
 
     def _update_treat_controls(self):
@@ -1202,7 +1206,17 @@ class PotteryStudio(QMainWindow):
         self.dirty_views.add('scheme')
         self._render_dirty_views()
 
+    def on_treat_clicked(self, _item):
+        # Qt reports a click after the selection change: a click that did not change the
+        # selection was on the area that was already selected -> deselect it
+        if self._treat_row_changed:
+            self._treat_row_changed = False
+            return
+        self.list_treat.setCurrentRow(-1)
+        self._treat_row_changed = False
+
     def on_treat_selected(self, row):
+        self._treat_row_changed = row >= 0
         sel = self._selected_treatment()
         if sel is not None:
             self.combo_treat.blockSignals(True)
@@ -1379,9 +1393,9 @@ class PotteryStudio(QMainWindow):
                     pts = pottery_processor.surface_dots(area_d, t['spacing'], t['irregularity'], seed=t['seed'])
                     if len(pts):
                         ax.scatter(pts[:, 0], pts[:, 1], s=t['width'] ** 2, c='black', marker='o', linewidths=0)
-        # The selected area's lasso (helper marking, never saved)
+        # The selected area's lasso (helper marking, never saved) – only while the lasso tool is on
         sel = self._selected_treatment()
-        if sel is not None and not self._exporting:
+        if sel is not None and not self._exporting and self.interaction == 'treatment':
             d = pottery_processor.uv_to_drawing(np.vstack([sel['lasso_uv'], sel['lasso_uv'][:1]]), fr)
             ax.plot(d[:, 0], d[:, 1], '--', color=PICK_COLOR, lw=1)
 
@@ -1740,7 +1754,12 @@ class PotteryStudio(QMainWindow):
         """Starts/stops a drawing tool on the 2D views: 'handle' / 'noise' lasso, 'section' line."""
         if mode is not None and mode == self.interaction:
             mode = None
+        # The selected treatment's outline shows only while the treatment lasso is on
+        outline_changes = (mode == 'treatment') != (self.interaction == 'treatment') and self.treatments
         self.interaction = mode
+        if outline_changes:
+            self.dirty_views.add('scheme')
+            self._render_dirty_views()
         self._line_start = None
         if mode in ('section', 'texture', 'treatment'):
             self.tabs.setCurrentIndex(1)
